@@ -14,6 +14,10 @@ Routes
 GET  /                              operator console (HTML)
 GET  /api/runs                      all runs as JSON
 POST /api/runs                      create a run (plan chosen in the UI)
+POST /api/preflights                submit a volume preflight; the run is
+                                    created only after both legs pass in 10 s
+GET  /api/preflights                recent preflights with per-leg results
+GET  /api/preflights/<probe_id>     one preflight (polled by the console)
 GET  /api/runs/<id>                 one run
 POST /api/runs/<id>/main-exit       manual main-container exit (fallback)
 POST /api/runs/<id>/retry-upload    re-upload the original file after failure
@@ -27,10 +31,15 @@ POST /api/jobs/<id>/produced        report producer output + digest
 POST /api/jobs/<id>/exit            report main-container exit code
 POST /api/jobs/claim-upload         claim an eligible upload assignment
 POST /api/jobs/<id>/upload-result   report upload success / failure / copy
+POST /api/jobs/preflight/claim-<check>   claim a preflight probe step
+POST /api/jobs/preflight/<probe>/<check> report a preflight probe step
 
-The in-process scheduler (``app/orchestrator.py``) starts the same worker loops
-as threads, so a plain ``flask run`` and the tests need no container runtime.
-In compose the scheduler is off and the two worker services use the HTTP routes.
+Preflight checks: ``main-write`` (producer), ``sidecar-read`` and
+``sidecar-write`` (sidecar). ``control-read`` is done by the control plane
+itself. The in-process scheduler (``app/orchestrator.py``) starts the same
+worker loops as threads, so a plain ``flask run`` and the tests need no
+container runtime. In compose the scheduler is off and the two worker services
+use the HTTP routes.
 """
 
 from __future__ import annotations
@@ -49,6 +58,7 @@ from flask import (
 )
 
 from .orchestrator import Orchestrator
+from .preflight import DEFAULT_TIMEOUT_S, PreflightManager, parse_faults
 from .state import RunStore, UploadJob, safe_filename
 from .workers import upload_job_to_dict
 
@@ -56,25 +66,83 @@ DATA_ROOT = Path(os.environ.get("DRILL_DATA_DIR", Path(__file__).resolve().paren
 WORKER_TOKEN = os.environ.get("DRILL_WORKER_TOKEN", "local-drill-worker")
 
 
+def parse_delays(body: dict) -> dict[str, float]:
+    return {
+        "main_delay": max(0.0, float(body.get("main_delay", 0) or 0)),
+        "upload_delay": max(0.0, float(body.get("upload_delay", 0) or 0)),
+        "produce_delay": max(0.0, float(body.get("produce_delay", 0) or 0)),
+    }
+
+
+def build_plan(body: dict) -> dict:
+    """Validate the console form and return the plan stored with a run.
+
+    Shared by ``POST /api/runs`` and ``POST /api/preflights`` so a job created
+    after a preflight gets exactly the parameters shown in the form.
+    """
+    lines = int(body.get("lines", 400))
+    if not (0 <= lines <= 200_000):
+        raise ValueError("lines must be between 0 and 200000")
+    filename = safe_filename(str(body.get("filename") or "reconciliation.csv"))
+    order = body.get("order") or "main_first"
+    if order not in ("main_first", "sidecar_first"):
+        raise ValueError("order must be main_first or sidecar_first")
+    delays = parse_delays(body)
+    main_exit = int(body.get("main_exit_code", 0) or 0)
+    upload_fail_once = bool(body.get("upload_fail_once", False))
+    return {
+        "filename": filename,
+        "lines": lines,
+        "plan": {
+            "order": order,
+            **delays,
+            "main_exit_code": main_exit,
+            "upload_fail_once": upload_fail_once,
+            "upload_fail_remaining": 1 if upload_fail_once else 0,
+        },
+    }
+
+
 def create_app(
     *,
     data_root: str | os.PathLike[str] | None = None,
     worker_token: str | None = None,
     start_scheduler: bool | None = None,
+    preflight_timeout: float | None = None,
+    preflight_faults: dict[str, str] | None = None,
 ) -> Flask:
     app = Flask(__name__, template_folder="templates", static_folder="static")
     root = Path(data_root) if data_root else DATA_ROOT
     token = worker_token or WORKER_TOKEN
     store = RunStore(root)
     orchestrator = Orchestrator(store, app.logger)
+    timeout = preflight_timeout
+    if timeout is None:
+        try:
+            timeout = float(os.environ.get("DRILL_PREFLIGHT_TIMEOUT", DEFAULT_TIMEOUT_S))
+        except ValueError:
+            timeout = DEFAULT_TIMEOUT_S
+    faults = preflight_faults
+    if faults is None:
+        faults = parse_faults(os.environ.get("DRILL_PREFLIGHT_FAULT"))
+    preflights = PreflightManager(
+        store,
+        timeout=timeout,
+        faults=faults,
+        wake=orchestrator.wake,
+        logger=app.logger,
+    )
     app.extensions["store"] = store
     app.extensions["orchestrator"] = orchestrator
+    app.extensions["preflights"] = preflights
     app.config["WORKER_TOKEN"] = token
+    orchestrator.attach_preflights(preflights)
 
     if start_scheduler is None:
         start_scheduler = os.environ.get("DRILL_SCHEDULER", "1") not in ("0", "false", "no")
     if start_scheduler:
         orchestrator.start()
+    preflights.start()
 
     # -- helpers ---------------------------------------------------------
     def base_url() -> str:
@@ -108,39 +176,41 @@ def create_app(
     def create_run():
         body = request.get_json(silent=True) or {}
         try:
-            lines = int(body.get("lines", 400))
-        except (TypeError, ValueError):
-            return jsonify({"error": "lines must be an integer"}), 400
-        filename = safe_filename(str(body.get("filename") or "reconciliation.csv"))
-        order = body.get("order") or "main_first"
-        if order not in ("main_first", "sidecar_first"):
-            return jsonify({"error": "order must be main_first or sidecar_first"}), 400
+            spec = build_plan(body)
+        except (TypeError, ValueError) as exc:
+            return jsonify({"error": str(exc)}), 400
         try:
-            main_delay = max(0.0, float(body.get("main_delay", 0) or 0))
-            upload_delay = max(0.0, float(body.get("upload_delay", 0) or 0))
-            produce_delay = max(0.0, float(body.get("produce_delay", 0) or 0))
-        except (TypeError, ValueError):
-            return jsonify({"error": "delays must be numbers"}), 400
-        try:
-            main_exit = int(body.get("main_exit_code", 0) or 0)
-        except (TypeError, ValueError):
-            return jsonify({"error": "main_exit_code must be an integer"}), 400
-        upload_fail_once = bool(body.get("upload_fail_once", False))
-        plan = {
-            "order": order,
-            "main_delay": main_delay,
-            "upload_delay": upload_delay,
-            "produce_delay": produce_delay,
-            "main_exit_code": main_exit,
-            "upload_fail_once": upload_fail_once,
-            "upload_fail_remaining": 1 if upload_fail_once else 0,
-        }
-        try:
-            run = store.create_run(filename=filename, lines=lines, plan=plan)
+            run = store.create_run(
+                filename=spec["filename"], lines=spec["lines"], plan=spec["plan"]
+            )
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         orchestrator.wake()
         return json_run(run), 201
+
+    # -- volume preflight ("验卷后启动") ---------------------------------
+    @app.post("/api/preflights")
+    def create_preflight():
+        body = request.get_json(silent=True) or {}
+        try:
+            spec = build_plan(body)
+        except (TypeError, ValueError) as exc:
+            return jsonify({"error": str(exc)}), 400
+        pf = preflights.submit(
+            filename=spec["filename"], lines=spec["lines"], plan=spec["plan"]
+        )
+        return jsonify(pf.as_dict()), 202
+
+    @app.get("/api/preflights")
+    def list_preflights():
+        return jsonify({"preflights": preflights.list()})
+
+    @app.get("/api/preflights/<probe_id>")
+    def get_preflight(probe_id: str):
+        pf = preflights.get(probe_id)
+        if pf is None:
+            abort(404, description="unknown preflight")
+        return jsonify(pf.as_dict())
 
     @app.get("/api/runs/<run_id>")
     def get_run(run_id: str):
@@ -259,6 +329,42 @@ def create_app(
             error=body.get("error"),
         )
         orchestrator.wake()
+        return jsonify(result), (200 if result.get("accepted") else 409)
+
+    # -- preflight worker routes ----------------------------------------
+    _PROBE_CLAIMS = {
+        "main-write": preflights.claim_main_write,
+        "sidecar-read": preflights.claim_sidecar_read,
+        "sidecar-write": preflights.claim_sidecar_write,
+    }
+
+    @app.post("/api/jobs/preflight/claim-<check_id>")
+    def claim_preflight(check_id: str):
+        require_worker()
+        claim = _PROBE_CLAIMS.get(check_id)
+        if claim is None:
+            abort(404, description="unknown preflight check")
+        return jsonify({"job": claim()})
+
+    _PROBE_REPORTS = {
+        "main-write": preflights.report_main_write,
+        "sidecar-read": preflights.report_sidecar_read,
+        "sidecar-write": preflights.report_sidecar_write,
+    }
+
+    @app.post("/api/jobs/preflight/<probe_id>/<check_id>")
+    def report_preflight(probe_id: str, check_id: str):
+        require_worker()
+        report = _PROBE_REPORTS.get(check_id)
+        if report is None:
+            abort(404, description="unknown preflight check")
+        body = request.get_json(silent=True) or {}
+        result = report(
+            probe_id,
+            str(body.get("token", "")),
+            ok=bool(body.get("ok", False)),
+            error=body.get("error"),
+        )
         return jsonify(result), (200 if result.get("accepted") else 409)
 
     @app.get("/api/healthz")

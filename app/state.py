@@ -283,22 +283,32 @@ class RunStore:
         filename: str = "reconciliation.csv",
         lines: int = 400,
         plan: Optional[dict[str, Any]] = None,
+        run_id: Optional[str] = None,
+        note: Optional[str] = None,
     ) -> Run:
         if not (0 <= lines <= 200_000):
             raise ValueError("lines must be between 0 and 200000")
-        run_id = new_token()[:12]
-        (self.runs_dir / run_id / "attempt-1").mkdir(parents=True, exist_ok=False)
-        run = Run(
-            run_id=run_id,
-            filename=safe_filename(filename),
-            lines=int(lines),
-            created_at=now_iso(),
-            plan=dict(plan or {}),
-            attempt=1,
-            attempt_token=new_token(),
-        )
-        run.log("submitted", "attempt 1 accepted; job dispatched")
+        if run_id is None:
+            run_id = new_token()[:12]
         with self._lock:
+            if run_id in self._runs:
+                raise ValueError("run id already exists")
+            # A preflight reserves the run id and its attempt directory before
+            # the volume check, so the directories may already exist.
+            (self.runs_dir / run_id / "attempt-1").mkdir(parents=True, exist_ok=True)
+            run = Run(
+                run_id=run_id,
+                filename=safe_filename(filename),
+                lines=int(lines),
+                created_at=now_iso(),
+                plan=dict(plan or {}),
+                attempt=1,
+                attempt_token=new_token(),
+            )
+            detail = "attempt 1 accepted; job dispatched"
+            if note:
+                detail = f"{detail}; {note}"
+            run.log("submitted", detail)
             self._runs[run_id] = run
         return run
 

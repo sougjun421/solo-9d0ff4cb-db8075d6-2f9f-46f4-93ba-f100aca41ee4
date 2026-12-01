@@ -22,6 +22,12 @@ class Orchestrator:
         self._workers = None
         self._started = False
         self._lock = threading.Lock()
+        self._preflights = None
+
+    def attach_preflights(self, preflights) -> None:
+        """Let the in-process worker loops claim preflight probe steps too."""
+        with self._lock:
+            self._preflights = preflights
 
     def start(self) -> None:
         with self._lock:
@@ -31,7 +37,9 @@ class Orchestrator:
             # does not pay for the worker module.
             from .workers import InProcessWorkers
 
-            self._workers = InProcessWorkers(self.store).start()
+            self._workers = InProcessWorkers(
+                self.store, preflights=self._preflights
+            ).start()
             self._started = True
             self.logger.info("in-process producer/sidecar workers started")
 

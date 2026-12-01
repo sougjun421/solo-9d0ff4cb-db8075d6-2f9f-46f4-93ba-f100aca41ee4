@@ -18,7 +18,15 @@ import signal
 import sys
 import threading
 
-from .workers import ApiClient, log, run_producer_loop, run_sidecar_loop
+from .workers import (
+    PRODUCER_PROBES,
+    SIDECAR_PROBES,
+    ApiClient,
+    log,
+    run_probe_loop,
+    run_producer_loop,
+    run_sidecar_loop,
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -52,7 +60,17 @@ def main(argv: list[str] | None = None) -> int:
 
     log(args.role, f"connected to {args.api}; polling for work")
     loop = run_producer_loop if args.role == "producer" else run_sidecar_loop
+    probes = PRODUCER_PROBES if args.role == "producer" else SIDECAR_PROBES
+    probe_thread = threading.Thread(
+        target=run_probe_loop,
+        args=(client, probes, stop),
+        kwargs={"poll": args.poll, "max_concurrent": args.max_concurrent},
+        name=f"drill-{args.role}-probes",
+        daemon=True,
+    )
+    probe_thread.start()
     loop(client, stop, poll=args.poll, max_concurrent=args.max_concurrent)
+    probe_thread.join(timeout=5)
     log(args.role, "stopped")
     return 0
 

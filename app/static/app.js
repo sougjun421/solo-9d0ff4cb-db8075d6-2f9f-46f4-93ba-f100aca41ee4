@@ -35,7 +35,46 @@ const EVENT_KIND_LABEL = {
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
-const state = { runs: [], toastTimer: null, pending: new Set() };
+const state = {
+  runs: [],
+  toastTimer: null,
+  pending: new Set(),
+  preflightId: null,
+  preflight: null,
+  activePoll: 0,
+};
+
+const PREFLIGHT_STATUS_LABEL = {
+  pending: "等待回报",
+  ok: "通过",
+  failed: "未通过",
+};
+
+const PREFLIGHT_VERDICT_LABEL = {
+  checking: "探测中…",
+  passed: "通过 · 已创建 Job",
+  failed: "未通过 · 未创建 Job",
+};
+
+const PREFLIGHT_EVENT_LABEL = {
+  submitted: "提交",
+  "main_write-ok": "主容器写源目录",
+  "main_write-failed": "主容器写源目录失败",
+  "main_write-missing": "主容器写源目录缺回报",
+  "sidecar_read-ok": "边车读回源目录",
+  "sidecar_read-failed": "边车读回源目录失败",
+  "sidecar_read-missing": "边车读回源目录缺回报",
+  "sidecar_write-ok": "边车写暂存目录",
+  "sidecar_write-failed": "边车写暂存目录失败",
+  "sidecar_write-missing": "边车写暂存目录缺回报",
+  "control_read-ok": "控制端读回暂存目录",
+  "control_read-failed": "控制端读回暂存目录失败",
+  "control_read-missing": "控制端读回暂存目录缺回报",
+  "job-created": "创建 Job",
+  "job-create-failed": "创建 Job 失败",
+  "report-ignored": "忽略迟到回报",
+  verdict: "判定",
+};
 
 function fmtBytes(n) {
   if (!n && n !== 0) return "—";
@@ -224,11 +263,139 @@ async function refresh() {
   }
 }
 
-$("#create-form").addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const form = ev.currentTarget;
+function renderPreflight(pf) {
+  const panel = $("#preflight-panel");
+  panel.hidden = false;
+
+  const verdict = $("#preflight-verdict");
+  verdict.textContent = PREFLIGHT_VERDICT_LABEL[pf.verdict] || pf.verdict;
+  verdict.className = `preflight-verdict ${pf.verdict}`;
+
+  const bits = [];
+  bits.push(`<span>探测 <b>${pf.probe_id}</b></span>`);
+  bits.push(`<span>参数 <b>${pf.filename}</b> · ${pf.lines} 行</span>`);
+  if (!pf.decided) {
+    bits.push(
+      `<span>剩余 <b>${pf.remaining_s.toFixed(1)}s</b> / ${pf.timeout_s}s</span>`
+    );
+  } else {
+    bits.push(`<span>判定于 <b>${(pf.decided_at || "").slice(11, 19)}</b></span>`);
+    bits.push(`<span>用时 <b>${pf.elapsed_s.toFixed(2)}s</b></span>`);
+  }
+  $("#preflight-meta").innerHTML = bits.join("");
+
+  const legs = $("#preflight-legs");
+  legs.innerHTML = "";
+  for (const leg of pf.legs) {
+    const card = document.createElement("div");
+    card.className = `leg ${leg.status}`;
+    const head = document.createElement("div");
+    head.className = "leg-head";
+    const title = document.createElement("span");
+    title.textContent = leg.label;
+    const badge = document.createElement("span");
+    badge.className = `leg-badge ${leg.status}`;
+    badge.textContent =
+      leg.status === "ok"
+        ? "通过"
+        : leg.status === "failed"
+        ? "未通过"
+        : "检查中";
+    head.append(title, badge);
+    const list = document.createElement("ul");
+    for (const check of leg.checks) {
+      const li = document.createElement("li");
+      li.className = check.status;
+      const mark = document.createElement("span");
+      mark.className = "check-mark";
+      mark.textContent =
+        check.status === "ok" ? "✓" : check.status === "failed" ? "✗" : "…";
+      const who = document.createElement("span");
+      who.className = "check-who";
+      who.textContent = `${check.actor} ${check.action}`;
+      const detail = document.createElement("span");
+      detail.className = "check-detail";
+      detail.textContent = check.detail || PREFLIGHT_STATUS_LABEL[check.status];
+      li.append(mark, who, detail);
+      list.appendChild(li);
+    }
+    card.append(head, list);
+    legs.appendChild(card);
+  }
+
+  const created = $("#preflight-created");
+  if (pf.created) {
+    created.hidden = false;
+    created.textContent = `已按提交时的参数创建 Job ${pf.run_id}（计划：${pf.plan.order === "sidecar_first" ? "边车先传" : "主容器先退"}，退出码 ${pf.plan.main_exit_code}），下方运行记录会继续显示它的进展。`;
+  } else if (pf.decided) {
+    created.hidden = false;
+    created.textContent = `本次未创建 Job。${(pf.failures || []).join("；")}`;
+  } else {
+    created.hidden = true;
+  }
+
+  const log = $("#preflight-events");
+  log.innerHTML = "";
+  for (const ev of (pf.events || []).slice().reverse()) {
+    const li = document.createElement("li");
+    li.dataset.kind = ev.kind;
+    const at = document.createElement("span");
+    at.className = "at";
+    at.textContent = ev.at.slice(11, 19);
+    const kind = document.createElement("span");
+    kind.className = "kind";
+    kind.textContent = `[${PREFLIGHT_EVENT_LABEL[ev.kind] || ev.kind}]`;
+    li.append(at, kind, document.createTextNode(" " + ev.detail));
+    log.appendChild(li);
+  }
+}
+
+function stopPreflightPoll() {
+  if (state.activePoll) {
+    clearInterval(state.activePoll);
+    state.activePoll = 0;
+  }
+}
+
+async function pollPreflight() {
+  if (!state.preflightId) return;
+  try {
+    const pf = await api("GET", `/api/preflights/${state.preflightId}`);
+    state.preflight = pf;
+    renderPreflight(pf);
+    if (pf.decided) {
+      stopPreflightPoll();
+      if (pf.created) {
+        toast("验卷通过，Job 已创建", "ok");
+        await refresh();
+      } else {
+        toast("验卷未通过，本次未创建 Job", "error");
+      }
+    }
+  } catch (err) {
+    if (String(err.message).includes("unknown preflight")) stopPreflightPoll();
+    console.error(err);
+  }
+}
+
+function startPreflight(probeId) {
+  state.preflightId = probeId;
+  state.preflight = null;
+  stopPreflightPoll();
+  $("#preflight-panel").hidden = false;
+  $("#preflight-meta").textContent = "已提交，等待探测回报…";
+  $("#preflight-legs").innerHTML = "";
+  $("#preflight-events").innerHTML = "";
+  $("#preflight-created").hidden = true;
+  $("#preflight-verdict").textContent = PREFLIGHT_VERDICT_LABEL.checking;
+  $("#preflight-verdict").className = "preflight-verdict checking";
+  pollPreflight();
+  state.activePoll = setInterval(pollPreflight, 250);
+}
+
+function formBody(form) {
   const fd = new FormData(form);
-  const body = {
+  return {
     filename: fd.get("filename") || "reconciliation.csv",
     lines: Number(fd.get("lines") || 400),
     order: fd.get("order"),
@@ -237,12 +404,40 @@ $("#create-form").addEventListener("submit", async (ev) => {
     main_exit_code: Number(fd.get("main_exit_code") || 0),
     upload_fail_once: fd.get("upload_fail_once") === "on",
   };
-  const btn = $("button[type=submit]", form);
+}
+
+async function submitPreflight(form) {
+  const pf = await api("POST", "/api/preflights", formBody(form));
+  toast("已提交验卷；10 秒内两段都通过才创建 Job", "info");
+  startPreflight(pf.probe_id);
+}
+
+async function submitDirect(form) {
+  await api("POST", "/api/runs", formBody(form));
+  toast("Job 已启动（未验卷）", "ok");
+  await refresh();
+}
+
+$("#create-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const form = ev.currentTarget;
+  const btn = $("#preflight-submit");
   btn.disabled = true;
   try {
-    await api("POST", "/api/runs", body);
-    toast("Job 已启动", "ok");
-    await refresh();
+    await submitPreflight(form);
+  } catch (err) {
+    toast(err.message || String(err), "error");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("#direct-submit").addEventListener("click", async () => {
+  const form = $("#create-form");
+  const btn = $("#direct-submit");
+  btn.disabled = true;
+  try {
+    await submitDirect(form);
   } catch (err) {
     toast(err.message || String(err), "error");
   } finally {

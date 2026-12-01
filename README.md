@@ -14,12 +14,42 @@
 | 可安排主容器退出与上传完成的先后 | `order=main_first` 或 `sidecar_first`；另有 `main_delay` / `upload_delay` 微调 |
 | 可模拟上传失败 | `upload_fail_once`，边车首次上传直接报失败并进入 `retrying` |
 | 主容器成功 + 上传完整才成功并开放下载 | 状态机只有 `PUBLISHED` 同时满足两者；下载路由按一次性 token 校验，未发布一律 404 |
+| **启动前验卷（“验卷后启动”）** | `POST /api/preflights`：提交参数后先在 10 秒窗口内探测两段卷读写，全部通过才按提交时的参数创建 Job；详见第一节末 |
 | 主容器成功但上传失败时可直接重传原文件 | `POST /api/runs/<id>/retry-upload`：只重新领取同一 attempt 的上传任务，源文件仍是原文件（校验值不变） |
 | 主容器失败立即可重跑 | 失败即进入 `main_failed`，`can_rerun=true`，`POST /runs/<id>/rerun` 新开 attempt |
 | 失败轮次文件不发布 | 主容器失败时把该 attempt 目录移入 `data/rejected/`，并删除暂存上传；发布目录永不写入 |
 | 迟到上传不能改新一轮状态/文件 | 每个 attempt 有独立 `attempt_token`，每次上传有独立 `upload_token`；结果必须回显两者，否则丢弃；发布文件按 `run+attempt` 分目录 |
 
-## 二、架构
+## 二、验卷后启动（卷预检）
+
+控制台默认按钮现在是 **“验卷后启动”**。它不会立刻创建 Job，而是先把表单参数暂存为一次
+*预检*（preflight），在提交后 **10 秒**窗口内完成两段独立的读写探测：
+
+| 段 | 写入方 | 读回方 | 目录 |
+| --- | --- | --- | --- |
+| 源文件目录 | 主容器（producer） | 边车（sidecar） | `runs/<run_id>/attempt-1/.probe-<token>` |
+| 上传暂存目录 | 边车（sidecar） | 控制端（Flask 进程） | `uploads/<run_id>/attempt-1/.probe-<token>` |
+
+* 探测内容在**提交时**生成（probe_id + 随机 nonce），读回方必须逐字节比对本次内容，
+  旧探测、别次提交的探测都过不了。
+* 两段互不阻塞：一段写入失败或迟迟无回报，另一段仍会继续完成自己的写入/读回。
+* 四个检查（写源、读源、写暂存、读暂存）**全部成功且都在 10 秒内**，控制端才按
+  **提交时暂存的参数**调用真正的 `create_run` 创建 Job。控制端自己推进判定，
+  所以**关闭网页也照常创建**（页面只是轮询 `/api/preflights/<id>` 展示结果）。
+* 写入失败、读回内容不符、到点仍缺回报：本次**不创建 Job**，网页按段显示每个检查的
+  通过/未通过/缺回报与原因。
+* 每次提交有唯一 `probe_id` 与 `probe_token`；一旦判定为通过/不通过，之后到达的迟到/重复/
+  伪造回报返回 409 并记 `report-ignored`，**不会多建 Job，也不会改变已结束的判定**
+  （创建的 run_id 也已在提交时预留，同一提交不可能建出第二个 Job）。
+* 探测文件名为 `.probe-*`，判定后延迟清理，**不进入**发布目录，也不参与交付或下载。
+* 已有 Job 完全不受预检影响：预检只占用自己的暂存 run_id，不进入运行表。
+* 直接调用 `POST /api/runs`（控制台的“直接启动（不验卷）”）仍保留原行为，便于对照。
+
+预检默认 10 秒，可用 `DRILL_PREFLIGHT_TIMEOUT` 覆盖。测试/演练用的故障注入为
+`DRILL_PREFLIGHT_FAULT="<check>=fail|hang[,...]"`，`check` 取
+`main_write｜sidecar_read｜sidecar_write｜control_read`。
+
+## 三、架构
 
 ```
                      HTTP（领任务 / 回结果）
@@ -53,7 +83,7 @@
 5. **租约回收**：边车崩溃不回报时，120s 后上传租约到期，记失败并允许重新领取；主容器进程消失时
    180s 后生产者租约到期，任务可被健康 worker 重新领取。两种情况下旧 token 都立即失效。
 
-## 三、启动
+## 四、启动
 
 ### Docker Compose（正式方式）
 
@@ -88,19 +118,22 @@ DRILL_DATA_DIR=./data .venv/bin/python -m app.worker_main --role producer --api 
 DRILL_DATA_DIR=./data .venv/bin/python -m app.worker_main --role sidecar  --api http://127.0.0.1:8080
 ```
 
-## 四、实测结果
+## 五、实测结果
 
 见 `HANDOFF.md`（收尾核对）中的实测记录与命令输出摘要。测试命令：
 
 ```bash
-.venv/bin/python -m pytest tests -q          # 19 passed
+.venv/bin/python -m pytest tests -q          # 36 passed
 .venv/bin/python -m scripts.interleave_drill --seed 7   # 交错演练
+.venv/bin/python scripts/preflight_drill.py --api http://127.0.0.1:8080 --scenario pass
+# 其余场景：leg-fail / readback-fail / silent（控制面带 DRILL_PREFLIGHT_FAULT 重启）
 ```
 
-## 五、目录
+## 六、目录
 
 ```
 app/__init__.py     Flask 工厂、UI 与 worker HTTP 接口
+app/preflight.py    验卷后启动：两段卷探测、10 秒判定、按提交参数建 Job
 app/state.py        运行状态机 + 文件发布/隔离（线程安全）
 app/workers.py      主容器/边车逻辑，ApiClient 与 StoreClient
 app/orchestrator.py 单进程模式的 worker 线程
@@ -108,6 +141,8 @@ app/worker_main.py  compose 中 producer/sidecar 的入口
 app/sample.py       确定性对账文件生成
 app/wsgi.py         gunicorn 入口
 scripts/interleave_drill.py  迟到结果/重传/重跑交错演练
+scripts/preflight_drill.py   验卷实跑（通过/单段失败/读回失败/缺回报）
 tests/test_drill.py 端到端 + 状态机单测
+tests/test_preflight.py 验卷端到端 + 判定/迟到回报/并发单测
 Dockerfile / docker-compose.yml
 ```

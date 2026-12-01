@@ -50,10 +50,25 @@
         </label>
       </div>
       <div class="actions">
-        <button type="submit" class="primary">启动 Job</button>
-        <span class="hint">同一轮内先成功退出、再完整上传才发布；失败轮次文件不发布。</span>
+        <button type="submit" class="primary" id="preflight-submit">验卷后启动</button>
+        <button type="button" class="ghost" id="direct-submit">直接启动（不验卷）</button>
+        <span class="hint">两段探测在提交后 10 秒内都通过才创建 Job；写入失败、读回失败或缺回报都不创建。</span>
       </div>
     </form>
+  </section>
+
+  <section class="panel preflight" id="preflight-panel" hidden>
+    <div class="panel-head">
+      <h2>验卷结果</h2>
+      <span class="preflight-verdict" id="preflight-verdict"></span>
+    </div>
+    <div class="preflight-meta" id="preflight-meta"></div>
+    <div class="legs" id="preflight-legs"></div>
+    <p class="preflight-created" id="preflight-created" hidden></p>
+    <details class="run-log">
+      <summary>探测事件日志</summary>
+      <ol id="preflight-events"></ol>
+    </details>
   </section>
 
   <section class="panel">

@@ -9,7 +9,8 @@
 | 组件 | 文件 | 作用 |
 | --- | --- | --- |
 | 状态机 / 发布器 | `app/state.py` | 内存运行表，线程安全；attempt/upload 双 token；原子发布、失败隔离 |
-| Flask 控制面 | `app/__init__.py` | 控制台页面、运行 API、worker HTTP API、下载路由 |
+| 卷预检 | `app/preflight.py` | 验卷后启动：两段探测、10 秒判定、按提交参数原子建 Job、迟到/重复回报隔离 |
+| Flask 控制面 | `app/__init__.py` | 控制台页面、运行 API、预检 API、worker HTTP API、下载路由 |
 | 容器逻辑 | `app/workers.py` | 主容器/边车逻辑；`ApiClient`（compose）与 `StoreClient`（单进程/测试） |
 | 单进程编排 | `app/orchestrator.py` | `flask run`/pytest 时把同两份 worker 逻辑跑成线程 |
 | worker 入口 | `app/worker_main.py` | compose 中 `producer`/`sidecar` 服务入口 |
@@ -47,6 +48,31 @@ producing ──upload done, main running──► awaiting_main ──main exit
 生成（sha256 上报）→ 控制面回读共享卷核对 → 边车复制后回读核对 → 控制面发布前再核对。
 任一步不符即上传失败，不会发布。下载地址含一次性 token，未发布/轮次过期一律 404。
 
+### 1.5 验卷后启动（`app/preflight.py`）
+
+启动表单的主按钮先提交一次**预检**，不直接建 Job：
+
+| 检查 | 写入方 | 读回方 | 落盘位置 |
+| --- | --- | --- | --- |
+| `main_write` | 主容器 | — | `runs/<run_id>/attempt-1/.probe-<token>` |
+| `sidecar_read` | — | 边车（逐字节比对本次内容） | 同上 |
+| `sidecar_write` | 边车 | — | `uploads/<run_id>/attempt-1/.probe-<token>` |
+| `control_read` | — | 控制端（Flask 进程，逐字节比对） | 同上 |
+
+* 提交时即生成 `probe_id`/`probe_token`/随机内容并**预留 run_id**，四个检查都成功后
+  `create_run(run_id=预留, plan=提交时的 plan)` 才把 Job 放进运行表；判定由控制端
+  监控线程推进（50ms tick），所以关闭网页不影响创建。
+* 两段独立：worker 的探测循环对每个 check 单独 claim（`app/workers.py` 的
+  `run_probe_loop`）；一段失败/缺回报不会中止另一段。
+* 统一判定：全部 ok → 通过；任一 failed 且无 pending → 失败；到 10 秒仍 pending →
+  记 `no report before the deadline`、该段失败。通过还必须发生在 deadline 之前。
+* 迟到/重复/伪造：`_resolve` 先比 token，再拒绝已判定（`report-ignored`，409）；
+  `decided` 单次置位，`create_run` 用预留 run_id（重复即 `ValueError`），因此一次提交
+  至多一个 Job，已结束判定不会被改写。
+* 探测文件 `.probe-*` 判定后清理（失败时连空目录一起删），不进 `published/`，不参与交付。
+* 生产/边车 worker 的探测线程：in-process 模式由 `InProcessWorkers` 起 4 条线程，
+  compose 模式由 `worker_main` 为每个角色起一条 probe 线程。
+
 ## 2. 实测
 
 环境限制：本机 **无 Docker/containerd、无 root、user namespace 被禁用**，无法真正 `docker compose up`。
@@ -57,7 +83,7 @@ producing ──upload done, main running──► awaiting_main ──main exit
 
 ```
 $ .venv/bin/python -m pytest tests -q
-19 passed in 2.96s
+36 passed in 13.22s
 ```
 
 覆盖：
@@ -72,6 +98,19 @@ $ .venv/bin/python -m pytest tests -q
 - 篡改暂存文件→校验失败→`retrying`；
 - 并发 8 个 claim 只有一个拿到上传任务；6 个并发上传结果只有一个 `accepted`，`published` 事件仅 1 条；
 - worker 接口缺少 token 一律 401；HTTP worker 客户端完整往返（produced/exit/upload）。
+
+验卷（`tests/test_preflight.py`，17 项）新增覆盖：
+- 四检查全过→按提交参数建**恰好一个** Job（文件名/行数/order/退出码/注入失败标志一致），
+  且该 Job 照常主容器+边车走完并发布；`published/`、`runs/`、`uploads/` 无 `.probe-*` 残留；
+- 不轮询预检时 Job 仍会被创建（关闭网页照办）；
+- 单段失败（`sidecar_read`、`main_write`、`control_read` 三种注入）→不建 Job，**另一段仍完成
+  全部检查**并在结果里显示为通过；
+- 边车写暂存缺回报→等到 deadline 才判失败，源段仍是 2/2 通过；控制端读回标为缺回报；
+- 判定后迟到/重复/伪造 token 回报→`accepted=false`，不建第二个 Job、判定与 run_id 不变；
+- 四检查刚齐但已过 deadline→不通过、不建 Job；
+- 已有 Job 与待判定预检并存时，已有 Job 正常发布，预检在期间不建 Job；
+- 预检路由缺 token 401；HTTP 预检 claim/report 全链路往返（compose 传输同构）；
+- 非法表单 400 且不留下预检/运行记录。
 
 ### 2.2 交错演练
 
@@ -111,10 +150,62 @@ uploads/97b62b9f0783/attempt-2/reconciliation.csv
 
 失败轮只有 `rejected/`，没有 `published/`，与新轮 attempt 目录互不覆盖。
 
-另外验证了单进程 `flask run`（`DRILL_SCHEDULER=1`）：边车先传完时 `awaiting_main/uploaded=true/downloadable=false`，
+而且验证了单进程 `flask run`（`DRILL_SCHEDULER=1`）：边车先传完时 `awaiting_main/uploaded=true/downloadable=false`，
 主退出后转 `published`，与 compose 同构路径行为一致。
 
-### 2.4 实测中发现并修复的问题
+### 2.4 验卷后启动：compose 同构实跑
+
+同样用 gunicorn 控制面 + 独立 producer/sidecar 进程，脚本 `scripts/preflight_drill.py`
+通过 HTTP 提交、轮询结果并断言。故障用控制面环境变量
+`DRILL_PREFLIGHT_FAULT`（同构于容器环境变量）注入，每轮重启控制面。
+
+```
+$ # 默认 10 s 窗口，无故障
+$ python scripts/preflight_drill.py --scenario pass
+[PASS] pass verdict: verdict=passed elapsed=0.205s remaining-window-respected=True
+[PASS] pass legs: source={'main_write': 'ok', 'sidecar_read': 'ok'} staging={'sidecar_write': 'ok', 'control_read': 'ok'}
+[PASS] exactly one job, submitted plan: runs=1 plan.order=sidecar_first
+[PASS] created job delivers: phase=published sha=7aca0a323934
+[PASS] download matches: 1980 bytes, 38 lines (header + 37)
+[PASS] probe files not delivered: no .probe-* under /tmp/drill/data/published
+scenario pass: OK
+
+$ # DRILL_PREFLIGHT_FAULT=sidecar_read=fail   单段（源段读回）失败
+[PASS] sidecar read-back injected failure verdict: verdict=failed failures=['source/sidecar_read: read-back failed: forced failure (fault injection)']
+[PASS] sidecar read-back injected failure check status: source={'main_write': 'ok', 'sidecar_read': 'failed'}
+[PASS] sidecar read-back injected failure other leg still checked: staging={'sidecar_write': 'ok', 'control_read': 'ok'}
+[PASS] sidecar read-back injected failure no job created: runs unchanged at 0
+scenario leg-fail: OK
+
+$ # DRILL_PREFLIGHT_FAULT=control_read=fail   控制端读回失败
+[PASS] control read-back injected failure verdict: verdict=failed failures=['staging/control_read: read-back failed: forced mismatch (fault injection)']
+[PASS] control read-back injected failure check status: staging={'sidecar_write': 'ok', 'control_read': 'failed'}
+[PASS] control read-back injected failure other leg still checked: source={'main_write': 'ok', 'sidecar_read': 'ok'}
+[PASS] control read-back injected failure no job created: runs unchanged at 0
+scenario readback-fail: OK
+
+$ # DRILL_PREFLIGHT_TIMEOUT=3 DRILL_PREFLIGHT_FAULT=sidecar_write=hang   缺回报
+[PASS] silent verdict at the deadline: verdict=failed elapsed=3.06s timeout=3.0s
+[PASS] silent: healthy leg still checked: source={'main_write': 'ok', 'sidecar_read': 'ok'}
+[PASS] silent: missing check named: staging={'sidecar_write': 'failed', 'control_read': 'failed'}
+[PASS] late report ignored, verdict unchanged: report-ignored events=1 runs=0
+scenario silent: OK
+```
+
+（缺回报一轮把窗口缩短到 3s 以节省时间；10s 默认窗口由自动化测试覆盖，见
+`test_missing_report_at_deadline_creates_nothing`。）
+
+补充实测：
+- **关闭网页照办**：`test_job_is_created_even_if_the_console_never_polls` 不轮询预检，Job 仍创建；
+  实跑中判定由 gunicorn 进程的监控线程完成，与轮询无关。
+- **并发提交不串号**：对运行中的控制面连续提交 10 次预检，10 次全部 `created=true`，
+  运行记录恰好增加 10 条，各自 run_id 与提交时的参数一一对应。
+- **迟到/伪造回报**：判定通过后再提交 `sidecar-write` 报告，返回 HTTP 409
+  `stale probe token`，`created` 仍为 true、运行数不变。
+- **探测文件不参与交付**：`published/`、`runs/`、`uploads/` 下均无 `.probe-*` 残留，
+  下载文件行数与提交行数一致（header + 37 行）。
+
+### 2.5 实测中发现并修复的问题
 
 1. HTTP `claim-upload` 漏发 `upload_delay`，导致 compose 路径下「慢边车」旋钮失效（单进程路径正常）。
    改为控制面与 `StoreClient` 共用 `upload_job_to_dict`，并补测 HTTP 往返。
@@ -122,16 +213,26 @@ uploads/97b62b9f0783/attempt-2/reconciliation.csv
    现在准确报 `stale attempt`（并补重放断言）。
 3. producer 进程崩溃会让运行永久停在 `producing`；补 producer 租约回收。
 4. 边车崩溃后上传永久卡在 `uploading`；补上传租约，到期记失败并允许重新领取。
+5. 预检 worker 报告用路由 id（`main-write`）寻址，而 claim 下发的是内部名
+   （`main_write`），导致报告被当成未知检查丢弃、所有预检都等到 deadline 判失败；
+   改为 claim 统一下发路由 id，并补 HTTP 往返测试。
 
 ## 3. 余项 / 未做
 
-1. **未在真实 Docker 上执行 `docker compose up`**（本机无容器运行时）。`Dockerfile`/`docker-compose.yml`
-   已按 compose 规范编写并做了 YAML 结构校验，但镜像构建与健康检查未实跑；首次在有 Docker 的机器上
-   启动时需确认 `depends_on: condition: service_healthy` 与卷权限（镜像内 `drill` 用户 UID 10001）。
-2. **状态仅在内存**：控制面重启后运行记录丢失（磁盘文件仍在）。演练够用；若要跨重启恢复需引入状态持久化。
-   因此 `control` 必须单进程多线程，不能横向扩副本。
-3. **无鉴权/CSRF**：控制台与运行 API 面向本地演练，未做登录与 CSRF；worker 接口仅用共享 token。
-4. **模拟而非真实 Kubernetes**：未使用 Job/Pod/emptyDir 资源，未接集群 controller；边车通过共享卷模拟 emptyDir。
-5. **文件大小/分片**：上传是内存外的流式复制，但单文件元数据在全量 sha256 时需完整读一遍；
+1. **未在真实 Docker 上执行 `docker compose up`**（本机无容器运行时：无 docker/containerd、
+   无 root、user namespace 禁用）。`Dockerfile`/`docker-compose.yml` 已按 compose 规范编写并做了
+   YAML 结构校验，验卷后的行为用**同构进程拓扑**实跑（gunicorn 控制面 + 两个独立 worker 进程，
+   HTTP 领任务 + 共享数据目录）；镜像构建、健康检查、卷权限（镜像内 `drill` UID 10001）仍需
+   首次在有 Docker 的机器上确认。`worker_main` 已为 producer/sidecar 各起一条预检探测线程，
+   compose 的服务定义无需改动。
+2. **预检故障注入是环境变量**（`DRILL_PREFLIGHT_FAULT`），不是每个 worker 自己的旋钮；
+   实跑时需连同控制面一起重启才能切换。控制台没有暴露该开关，以免误用。
+3. 预检状态与运行记录一样**只在内存**：控制面重启后未判定的预检丢失（此时也不会创建 Job）；
+   已创建的 Job 记录同样丢失。跨重启恢复仍需要状态持久化。
+4. 预检的 10 秒窗口是**服务端硬上限**（`DRILL_PREFLIGHT_TIMEOUT` 可改），不随网页存活；
+   若 worker 全部离线，预检会在到点后判失败而不是无限等待。
+5. **无鉴权/CSRF**：控制台与运行 API 面向本地演练，未做登录与 CSRF；worker 接口仅用共享 token。
+6. **模拟而非真实 Kubernetes**：未使用 Job/Pod/emptyDir 资源，未接集群 controller；边车通过共享卷模拟 emptyDir。
+7. **文件大小/分片**：上传是内存外的流式复制，但单文件元数据在全量 sha256 时需完整读一遍；
    超大文件（数十 GB）还需要分片与断点续传。
-6. **清理策略**：`published/`、`rejected/`、`uploads/` 不会自动清理，长期运行需加保留策略。
+8. **清理策略**：`published/`、`rejected/`、`uploads/` 不会自动清理，长期运行需加保留策略。

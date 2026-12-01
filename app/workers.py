@@ -17,6 +17,19 @@ once:
     claim_upload()                       -> job or None
     report_upload_result(job, success, error)
 
+Preflight ("验卷后启动") adds three probe operations:
+
+    claim_probe(check_id)                -> probe job or None
+    report_probe(probe, ok, error)
+
+* producer: ``main-write``  - write the probe into the source directory;
+* sidecar:  ``sidecar-read`` - read that probe back and compare the content;
+            ``sidecar-write`` - write a separate probe into the upload staging
+            directory (the control plane reads it back itself).
+
+The probe files are named ``.probe-<token>`` and never participate in the
+delivery: the producer output, staging upload and published file are untouched.
+
 The producer generates the reconciliation file itself and writes it to the
 attempt directory (the shared volume). The sidecar copies that file to the
 local upload directory, streaming and verifying it, exactly like a real
@@ -60,13 +73,18 @@ class Client(Protocol):
     def report_upload_result(
         self, job: dict[str, Any], *, success: bool, error: Optional[str] = None
     ) -> dict[str, Any]: ...
+    def claim_probe(self, check_id: str) -> Optional[dict[str, Any]]: ...
+    def report_probe(
+        self, probe: dict[str, Any], *, ok: bool, error: Optional[str] = None
+    ) -> dict[str, Any]: ...
 
 
 class StoreClient:
     """Direct client used by in-process workers and unit tests."""
 
-    def __init__(self, store: RunStore):
+    def __init__(self, store: RunStore, preflights=None):
         self.store = store
+        self.preflights = preflights
 
     def claim_main(self) -> Optional[dict[str, Any]]:
         return self.store.claim_producer()
@@ -94,6 +112,33 @@ class StoreClient:
     ) -> dict[str, Any]:
         return self.store.complete_upload(
             _dict_to_job(job), success=success, error=error
+        )
+
+    # -- preflight probes ------------------------------------------------
+    def claim_probe(self, check_id: str) -> Optional[dict[str, Any]]:
+        if self.preflights is None:
+            return None
+        claim = {
+            "main-write": self.preflights.claim_main_write,
+            "sidecar-read": self.preflights.claim_sidecar_read,
+            "sidecar-write": self.preflights.claim_sidecar_write,
+        }.get(check_id)
+        return claim() if claim else None
+
+    def report_probe(
+        self, probe: dict[str, Any], *, ok: bool, error: Optional[str] = None
+    ) -> dict[str, Any]:
+        if self.preflights is None:
+            return {"accepted": False, "reason": "preflight disabled"}
+        report = {
+            "main-write": self.preflights.report_main_write,
+            "sidecar-read": self.preflights.report_sidecar_read,
+            "sidecar-write": self.preflights.report_sidecar_write,
+        }.get(probe.get("check", ""))
+        if report is None:
+            return {"accepted": False, "reason": "unknown preflight check"}
+        return report(
+            str(probe["probe_id"]), str(probe.get("token", "")), ok=ok, error=error
         )
 
 
@@ -193,6 +238,21 @@ class ApiClient:
                 "success": success,
                 "error": error,
             },
+        )
+
+    # -- preflight probes ------------------------------------------------
+    def claim_probe(self, check_id: str) -> Optional[dict[str, Any]]:
+        return self._request(
+            "POST", f"/api/jobs/preflight/claim-{check_id}"
+        ).get("job")
+
+    def report_probe(
+        self, probe: dict[str, Any], *, ok: bool, error: Optional[str] = None
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/api/jobs/preflight/{probe['probe_id']}/{probe['check']}",
+            {"token": probe.get("token", ""), "ok": ok, "error": error},
         )
 
 
@@ -357,6 +417,80 @@ def sidecar_handle(client: Client, job: dict[str, Any], stop: threading.Event) -
 
 
 # ---------------------------------------------------------------------------
+# Preflight probes ("验卷后启动")
+# ---------------------------------------------------------------------------
+def _probe_fault(probe: dict[str, Any]) -> Optional[str]:
+    """Simulate a broken volume leg when fault injection is enabled."""
+    fault = probe.get("fault")
+    if fault not in ("fail", "hang"):
+        return None
+    if fault == "hang":
+        # Stay silent until the control plane's deadline has long passed.
+        remaining = float(probe.get("deadline_in_s", 0) or 0)
+        time.sleep(max(0.0, remaining) + 1.0)
+        return "silent past the deadline (fault injection)"
+    return "forced failure (fault injection)"
+
+
+def probe_handle(
+    client: Client, check_id: str, probe: dict[str, Any], stop: threading.Event
+) -> None:
+    """Run one probe step and report it. Never raises past the worker loop."""
+    fault = _probe_fault(probe)
+    if fault is not None:
+        log("probe", f"{check_id}: {fault}")
+        client.report_probe(probe, ok=False, error=fault)
+        return
+
+    if check_id == "main-write":
+        data = str(probe.get("content", "")).encode("utf-8")
+        # The deadline may already have passed while a busy worker waited.
+        if stop.is_set():
+            return
+        try:
+            write_file_atomically(probe["path"], data)
+        except OSError as exc:
+            client.report_probe(probe, ok=False, error=f"write failed: {exc}")
+            log("probe", f"main-write failed: {exc}")
+            return
+        client.report_probe(probe, ok=True)
+        log("probe", f"main-write ok: {probe['size']} bytes into the source directory")
+        return
+
+    if check_id == "sidecar-read":
+        try:
+            with open(probe["source_path"], "rb") as fh:
+                data = fh.read()
+        except OSError as exc:
+            client.report_probe(probe, ok=False, error=f"read failed: {exc}")
+            log("probe", f"sidecar-read failed: {exc}")
+            return
+        if data != str(probe.get("content", "")).encode("utf-8"):
+            client.report_probe(
+                probe, ok=False, error="read-back content does not match this submission"
+            )
+            log("probe", "sidecar-read failed: content mismatch")
+            return
+        client.report_probe(probe, ok=True)
+        log("probe", "sidecar-read ok: source-directory content matches")
+        return
+
+    if check_id == "sidecar-write":
+        data = str(probe.get("content", "")).encode("utf-8")
+        try:
+            write_file_atomically(probe["staging_path"], data)
+        except OSError as exc:
+            client.report_probe(probe, ok=False, error=f"write failed: {exc}")
+            log("probe", f"sidecar-write failed: {exc}")
+            return
+        client.report_probe(probe, ok=True)
+        log("probe", "sidecar-write ok: probe staged for the control plane")
+        return
+
+    log("probe", f"unknown probe check {check_id}")
+
+
+# ---------------------------------------------------------------------------
 # Worker pools
 # ---------------------------------------------------------------------------
 def _loop(
@@ -449,6 +583,47 @@ def run_sidecar_loop(
     )
 
 
+PRODUCER_PROBES = ("main-write",)
+SIDECAR_PROBES = ("sidecar-read", "sidecar-write")
+
+
+def run_probe_loop(
+    client: Client,
+    checks: tuple[str, ...],
+    stop: threading.Event,
+    *,
+    poll: float = 0.15,
+    max_concurrent: int = 4,
+    wake: threading.Event | None = None,
+) -> None:
+    """Preflight probe loop; each ``checks`` entry is claimed independently."""
+
+    def claim() -> Optional[tuple[str, dict[str, Any]]]:
+        for check_id in checks:
+            try:
+                probe = client.claim_probe(check_id)
+            except Exception as exc:  # noqa: BLE001 - keep probing the other checks
+                log("probe", f"claim {check_id} failed: {type(exc).__name__}: {exc}")
+                continue
+            if probe is not None:
+                return check_id, probe
+        return None
+
+    def handle(c: Client, item: tuple[str, dict[str, Any]], s: threading.Event) -> None:
+        probe_handle(c, item[0], item[1], s)
+
+    _loop(
+        client,
+        "probe",
+        claim,
+        handle,
+        stop,
+        poll=poll,
+        max_concurrent=max_concurrent,
+        wake=wake,
+    )
+
+
 class InProcessWorkers:
     """Producer + sidecar threads bound to one in-process store."""
 
@@ -458,34 +633,52 @@ class InProcessWorkers:
         *,
         poll: float = 0.1,
         max_concurrent: int = 8,
+        preflights=None,
     ):
         self.store = store
+        self.preflights = preflights
         self.stop = threading.Event()
         self.wake_event = threading.Event()
-        self.client = StoreClient(store)
+        self.client = StoreClient(store, preflights)
         self._poll = poll
         self._max = max_concurrent
         self._threads: list[threading.Thread] = []
 
     def start(self) -> "InProcessWorkers":
+        def thread(name: str, target, *args, **kwargs):
+            return threading.Thread(
+                target=target,
+                args=args,
+                kwargs={
+                    "poll": self._poll,
+                    "max_concurrent": self._max,
+                    "wake": self.wake_event,
+                    **kwargs,
+                },
+                name=name,
+                daemon=True,
+            )
+
         self._threads = [
-            threading.Thread(
-                target=run_producer_loop,
-                args=(self.client, self.stop),
-                kwargs={"poll": self._poll, "max_concurrent": self._max, "wake": self.wake_event},
-                name="drill-producer",
-                daemon=True,
+            thread("drill-producer", run_producer_loop, self.client, self.stop),
+            thread("drill-sidecar", run_sidecar_loop, self.client, self.stop),
+            thread(
+                "drill-producer-probes",
+                run_probe_loop,
+                self.client,
+                PRODUCER_PROBES,
+                self.stop,
             ),
-            threading.Thread(
-                target=run_sidecar_loop,
-                args=(self.client, self.stop),
-                kwargs={"poll": self._poll, "max_concurrent": self._max, "wake": self.wake_event},
-                name="drill-sidecar",
-                daemon=True,
+            thread(
+                "drill-sidecar-probes",
+                run_probe_loop,
+                self.client,
+                SIDECAR_PROBES,
+                self.stop,
             ),
         ]
-        for thread in self._threads:
-            thread.start()
+        for thread_obj in self._threads:
+            thread_obj.start()
         return self
 
     def wake(self) -> None:
